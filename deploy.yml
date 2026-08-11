@@ -1,0 +1,176 @@
+---
+- name: Hardening Security and Base Configuration
+  hosts: all
+  become: yes
+  tasks:
+    - name: Disable Root Login via SSH
+      ansible.builtin.lineinfile:
+        path: /etc/ssh/sshd_config
+        regexp: '^PermitRootLogin'
+        line: 'PermitRootLogin no'
+        state: present
+      notify: Restart SSH
+
+    - name: Enable UFW Firewall
+      community.general.ufw:
+        state: enabled
+        policy: deny
+
+    - name: Allow SSH Traffic
+      community.general.ufw:
+        rule: allow
+        port: '22'
+        proto: tcp
+
+  handlers:
+    - name: Restart SSH
+      ansible.builtin.service:
+        name: ssh
+        state: restarted
+
+# ==========================================
+# WEB SERVER SETUP & APPLICATION DEPLOYMENT
+# ==========================================
+- name: Configure Web Servers and Deploy Node.js/React App
+  hosts: webservers
+  become: yes
+  vars:
+    node_version: "node_20.x"
+    repo_url: "https://github.com"
+    app_dir: "/var/www/mern-app"
+    db_private_ip: "10.0.x.x"  # Replace with actual DB Internal IP
+
+  tasks:
+    - name: Open HTTP/HTTPS ports in firewall
+      community.general.ufw:
+        rule: allow
+        port: "{{ item }}"
+        proto: tcp
+      loop: ['80', '443', '5000']
+
+    - name: Install Node.js cryptographic setup keys
+      ansible.builtin.apt_key:
+        url: https://nodesource.com
+        state: present
+
+    - name: Add NodeSource official repository
+      ansible.builtin.apt_repository:
+        repo: "deb https://nodesource.com{{ node_version }} nodistro main"
+        state: present
+
+    - name: Install Node.js, NPM, and Git
+      ansible.builtin.apt:
+        name:
+          - nodejs
+          - git
+        state: latest
+        update_cache: yes
+
+    - name: Create isolated application directory housing
+      ansible.builtin.file:
+        path: "{{ app_dir }}"
+        state: directory
+        owner: ubuntu
+        group: ubuntu
+        mode: '0755'
+
+    - name: Clone the MERN application from Version Control
+      ansible.builtin.git:
+        repo: "{{ repo_url }}"
+        dest: "{{ app_dir }}"
+        version: main
+      become: no
+
+    - name: Install Backend Node dependencies
+      community.general.npm:
+        path: "{{ app_dir }}/backend"
+        state: present
+      become: no
+
+    - name: Install Frontend React dependencies
+      community.general.npm:
+        path: "{{ app_dir }}/frontend"
+        state: present
+      become: no
+
+    - name: Inject Environment Variables for Production
+      ansible.builtin.template:
+        src: env.j2
+        dest: "{{ app_dir }}/backend/.env"
+        owner: ubuntu
+        group: ubuntu
+        mode: '0600'
+
+    - name: Globally install PM2 Process Manager
+      community.general.npm:
+        name: pm2
+        global: yes
+
+    - name: Start or Reload Node.js Application execution via PM2
+      ansible.builtin.shell: |
+        pm2 describe backend > /dev/null && pm2 reload backend || pm2 start server.js --name "backend"
+      args:
+        chdir: "{{ app_dir }}/backend"
+      become_user: ubuntu
+
+# ==========================================
+# DATABASE SERVER SETUP & HARDENING
+# ==========================================
+- name: Configure Dedicated Database Cluster Instance
+  hosts: dbservers
+  become: yes
+  vars:
+    mongo_version: "7.0"
+    web_server_private_ip: "10.0.x.x"  # Replace with actual Web Server Internal IP
+
+  tasks:
+    - name: Restrict Database access strictly to Web Server IP
+      community.general.ufw:
+        rule: allow
+        from_ip: "{{ web_server_private_ip }}"
+        port: '27017'
+        proto: tcp
+
+    - name: Download MongoDB GPG public key
+      ansible.builtin.apt_key:
+        url: "https://mongodb.org{{ mongo_version }}.asc"
+        state: present
+
+    - name: Add official MongoDB repository definition
+      ansible.builtin.apt_repository:
+        repo: "deb [ arch=amd64,arm64 ] https://mongodb.org jammy/mongodb-org/{{ mongo_version }} multiverse"
+        state: present
+
+    - name: Install MongoDB community binaries
+      ansible.builtin.apt:
+        name: mongodb-org
+        state: present
+        update_cache: yes
+
+    - name: Bind MongoDB instance to accept internal VPC networking layout
+      ansible.builtin.lineinfile:
+        path: /etc/mongod.conf
+        regexp: '^\s*bindIp:.*'
+        line: '  bindIp: 127.0.0.1,{{ ansible_default_ipv4.address }}'
+      notify: Restart MongoDB
+
+    - name: Enable authorization control block inside MongoDB config
+      ansible.builtin.blockinfile:
+        path: /etc/mongod.conf
+        insertafter: '^security:'
+        block: |
+          security:
+            authorization: enabled
+      notify: Restart MongoDB
+
+    - name: Ensure MongoDB service daemon runs automatically on system boot
+      ansible.builtin.systemd:
+        name: mongod
+        state: started
+        enabled: yes
+
+  handlers:
+    - name: Restart MongoDB
+      ansible.builtin.service:
+        name: mongod
+        state: restarted
